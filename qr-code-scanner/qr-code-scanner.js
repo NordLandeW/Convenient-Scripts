@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         QR Code Scanner
 // @namespace    http://tampermonkey.net/
-// @version      2.3.1
+// @version      2.3.2
 // @description  智能识别网页图片中的二维码，支持在线API和本地离线识别，带有设置页面。
 // @author       nord
 // @match        *://*/*
@@ -186,6 +186,11 @@
             background: #f2f4f7; padding: 12px; border-radius: 8px; margin-bottom: 15px;
             line-height: 1.5; color: #444; border: 1px solid rgba(0,0,0,0.02);
         }
+        .qr-paste {
+            padding: 12px; border: 1px dashed var(--qr-primary); border-radius: 8px;
+            font-size: 13px; color: #333; text-align: center; cursor: text;
+        }
+        .qr-paste:focus { outline: 2px solid var(--qr-primary); }
         .qr-settings-label { display: block; font-size: 12px; color: #666; margin-bottom: 8px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; }
         .qr-radio-group { display: flex; flex-direction: column; gap: 8px; }
         .qr-radio-item {
@@ -394,10 +399,9 @@
          * Select provider/method based on user settings and capability.
          * Prefer URL method to minimize data transfer, fallback to upload when supported.
          */
-        async decode(imageUrl) {
-            const providerKey = Settings.provider;
+        async decode(providerKey, imageUrl, img) {
             if (providerKey === 'local') {
-                return this.decodeLocal(imageUrl);
+                return this.decodeLocal(imageUrl, img);
             }
             const caps = (PROVIDER_CAPS[providerKey] || {});
             let method = Settings.apiMethod || 'auto';
@@ -524,15 +528,77 @@
             }
         }
 
-        async decodeLocal(imageUrl) {
-            const blob = await this.fetchImageBlob(imageUrl);
+        readPixels(img) {
+            const canvas = document.createElement('canvas');
+            canvas.width = img.naturalWidth ?? img.width;
+            canvas.height = img.naturalHeight ?? img.height;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            return ctx.getImageData(0, 0, canvas.width, canvas.height);
+        }
 
+        // jsQR ignores alpha. Keep light codes on transparent black readable, then
+        // try a white backing for dark codes, without fetching or drawing the image again.
+        compositeOnWhite(data) {
+            let changed = false;
+            for (let i = 3; i < data.length; i += 4) {
+                if (data[i] === 255) continue;
+                const alpha = data[i] / 255;
+                for (let c = i - 3; c < i; c++) data[c] = data[c] * alpha + 255 - data[i];
+                data[i] = 255;
+                changed = true;
+            }
+            return changed;
+        }
+
+        decodePixels({ data, width, height }) {
+            let code;
+            try {
+                code = jsQR(data, width, height);
+                if (!code && this.compositeOnWhite(data)) code = jsQR(data, width, height);
+            } catch {
+                throw "解析错误";
+            }
+            if (!code) throw "未发现二维码";
+            return code.data;
+        }
+
+        async decodeLocal(imageUrl, img) {
+            // The displayed image may outlive a one-use URL or a revoked blob URL.
+            if (img?.complete && img.naturalWidth && img.naturalHeight) {
+                let pixels;
+                try {
+                    pixels = this.readPixels(img);
+                } catch (e) {
+                    // A cross-origin image can be visible but taint the canvas.
+                    if (e.name !== 'SecurityError' && e.name !== 'InvalidStateError') throw "无法读取图片像素";
+                }
+                // A readable image with no QR code must not trigger another download.
+                if (pixels) return this.decodePixels(pixels);
+            }
+            return this.decodeLocalBlob(await this.fetchImageBlob(imageUrl));
+        }
+
+        async decodeLocalBlob(blob) {
             try {
                 if (await this.isAnimatedBlob(blob)) throw "不支持动图图片格式";
             } catch (e) {
                 if (typeof e === 'string') throw e;
             }
 
+            // Decode bytes in memory; a site's img-src policy may exclude blob: URLs.
+            if (typeof createImageBitmap === 'function') {
+                const bitmap = await createImageBitmap(blob).catch(() => null);
+                if (bitmap) {
+                    try {
+                        return this.decodePixels(this.readPixels(bitmap));
+                    } finally {
+                        bitmap.close();
+                    }
+                }
+            }
+
+            // Retain the image element path for formats not supported by createImageBitmap.
             const blobUrl = URL.createObjectURL(blob);
             try {
                 const img = await new Promise((resolve, reject) => {
@@ -541,17 +607,7 @@
                     i.onerror = () => reject("图片加载失败");
                     i.src = blobUrl;
                 });
-
-                const canvas = document.createElement('canvas');
-                const ctx = canvas.getContext('2d');
-                canvas.width = img.width;
-                canvas.height = img.height;
-                ctx.drawImage(img, 0, 0);
-
-                const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-                const code = jsQR(imageData.data, imageData.width, imageData.height);
-                if (!code) throw "未发现二维码";
-                return code.data;
+                return this.decodePixels(this.readPixels(img));
             } catch (e) {
                 if (typeof e === 'string') throw e;
                 throw "解析错误";
@@ -644,7 +700,7 @@
             });
             btn.addEventListener('click', (e) => {
                 e.stopPropagation();
-                if (this.currentImg) this.processImage(this.getImageUrl(this.currentImg));
+                if (this.currentImg) this.processImage({ img: this.currentImg });
             });
         },
 
@@ -690,7 +746,7 @@
                         </div>
                         <div class="qr-radio-item" data-val="local">
                             <div class="qr-radio-circle"></div>
-                            <div class="qr-radio-info"><span class="qr-radio-title">本地离线 (jsQR)</span><span class="qr-radio-desc">隐私安全，支持任何图片格式</span></div>
+                            <div class="qr-radio-info"><span class="qr-radio-title">本地离线 (jsQR)</span><span class="qr-radio-desc">优先读取已加载的图片，无法读取时尝试下载原图，不上传</span></div>
                         </div>
                     </div>
                 </div>
@@ -934,22 +990,25 @@
             }, 200);
         },
 
-        async processImage(url) {
-            this.showLoading();
+        async processImage({ img, file }) {
+            const provider = file ? 'local' : Settings.provider;
+            this.showLoading(provider);
             this.openModal(this.resultModal);
             try {
-                const result = await decoder.decode(url);
+                const result = file
+                    ? await decoder.decodeLocalBlob(file)
+                    : await decoder.decode(provider, this.getImageUrl(img), img);
                 this.showContent(result);
             } catch (err) {
-                this.showError(err);
+                this.showError(err, provider === 'local');
             }
         },
 
-        showLoading() {
+        showLoading(provider) {
             this.resultModal.querySelector('.qr-body-container').innerHTML = `
                 <div class="qr-loading-wrap">
                     <div class="qr-spinner"></div>
-                    <div>${Settings.provider === 'local' ? '本地分析中...' : '云端识别中...'}</div>
+                    <div>${provider === 'local' ? '本地分析中...' : '云端识别中...'}</div>
                 </div>`;
         },
 
@@ -971,9 +1030,26 @@
             if (isUrl) container.querySelector('#qr-go-res').onclick = () => GM_openInTab(text, {active:true});
         },
 
-        showError(msg) {
-            this.resultModal.querySelector('.qr-body-container').innerHTML =
-                `<div class="qr-modal-content" style="color:#d93025;background:#fce8e6;">识别失败: ${msg}</div>`;
+        showError(msg, local) {
+            const container = this.resultModal.querySelector('.qr-body-container');
+            container.innerHTML = `<div class="qr-modal-content" style="color:#d93025;background:#fce8e6;"></div>`;
+            container.firstElementChild.textContent = `识别失败: ${msg}`;
+            if (!local) return;
+
+            // Only handle images deliberately pasted into this dialog, never page-wide paste events.
+            const target = document.createElement('div');
+            target.className = 'qr-paste';
+            target.tabIndex = 0;
+            target.textContent = '复制图片或截图后，点此按 Ctrl+V 本地识别';
+            target.addEventListener('paste', e => {
+                if (document.activeElement !== target || !this.resultModal.classList.contains('active')) return;
+                e.preventDefault();
+                e.stopPropagation();
+                const file = Array.from(e.clipboardData?.files || []).find(f => f.type.startsWith('image/'));
+                if (file) this.processImage({ file });
+                else this.showToast('请粘贴图片，而不是图片地址');
+            });
+            container.appendChild(target);
         },
 
         openSettings() {
